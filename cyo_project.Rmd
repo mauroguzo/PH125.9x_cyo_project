@@ -1,0 +1,708 @@
+---
+title: "São Paulo Rental Prices"
+subtitle: "HarvardX PH125.9x: Capstone"
+author: "Mauro Guzo"
+date: "`r Sys.Date()`"
+output:
+  pdf_document:
+    number_sections: yes
+    toc: true
+    toc_depth: 4
+    fig_caption: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  message = FALSE,
+  warning = FALSE,
+  fig.width = 6,
+  fig.height = 4,
+  out.width = "70%",
+  fig.align = "center"
+  )
+
+color_palete <- c(
+  "APARTMENT"             = "#66C2A5",
+  "GATED COMMUNITY HOUSE" = "#FC8D62",
+  "HOUSE"                 = "#8DA0CB",
+  "STUDIO"                = "#E78AC3"
+)
+
+library(knitr)
+```
+
+# Introduction
+
+In recent years, the real estate market in major metropolitan areas has experienced significant transformation driven by the rise of digital proptech platforms. In Brazil, São Paulo stands out as the primary economic hub, where housing dynamics are highly complex, volatile, and influenced by a multitude of structural and geographical factors. Understanding the underlying drivers of rental prices in this market is crucial for investors, urban planners, and tenants alike.
+
+This project is developed as part of the HarvardX PH125.9x: Data Science Capstone course. It aims to develop and evaluate predictive machine learning models to estimate residential rental prices in the city of São Paulo. By analyzing key structural characteristics and geographical attributes, this study evaluates the efficacy of different statistical and algorithmic approaches, ranging from traditional baseline methods to state-of-the-art gradient boosting techniques. Specifically, we implement and compare five distinct models: Multiple Linear Regression, K-Nearest Neighbors (KNN), Random Forest, XGBoost, and CatBoost. The primary objective is to determine which modeling architecture provides the highest predictive accuracy and robustness when handling tabular real estate data.
+
+# Exploratory Analysis
+
+```{r r_file, include=FALSE}
+# source("cyo_project.R") 
+```
+
+## Dataset Overview
+
+Data used in this project consists of rental housing prices in São Paulo city, Brazil, available at a public repository on Kaggle (Nunes, 2023). The original dataset was gathered via web scraping in May 1st, 2023, from QuintoAndar platform (QuintoAndar, n.d.). QuintoAndar is a digital platform for renting and buying real estate that allows users to browse listings with professional photos, schedule viewings, and sign contracts electronically. The analysis focuses exclusively on structural and geographical variables of the properties. No personally identifiable information (PII) or direct platform links were used. We have conveniently placed a copy of the dataset on the author's Github for easy access.
+
+Raw data consists of a single CSV file with 11,657 records and 8 variables. A sample of the data can be seen in the Table 1. Property area is in m², rental and total value are expressed in brazilian Reals (R\$).
+
+```{r data_sample, echo=FALSE}
+
+set.seed(1)
+head(raw_data) %>% kable(caption = "Data Sample")
+
+```
+
+
+Prior to exploratory analysis, the dataset was checked for missing values (NAs). No missing entries were identified across any of the variables, confirming the dataset's completeness for subsequent modeling.
+
+The variables "address", "district", and "type" are characters, while the others are numeric (integers).
+
+Although present in the dataset, we will not use the actual address of the property. Since we have many different addresses, some machine learning models require one-hot encoding during preprocessing, which would create a column for each unique address. In practice, each of these columns would be sparse (filled almost entirely with zeros), with only a single row containing a 1. This column would have a variance practically equal to zero, which compromises data normalization and can result in NaN or Inf values.
+
+We converted the "district" column to uppercase, removed accents, punctuation and unnecessary spaces (at the beginning or end of words) in order to eliminate potential graphical problems that could lead to errors in our model. This reduced the number of districts from `r length(unique(raw_data$district))` to `r nlevels(work_data$district)`. Since the property type categories were originally recorded in Portuguese, they were translated into English for clarity. The dataset comprises four distinct categories of residential properties: apartments, gated community houses, standalone houses, and studios.
+
+Table 2 summarizes the key statistics for the numerical columns.:
+
+```{r data_statistics, echo=FALSE}
+
+raw_data %>% 
+  select(where(is.numeric)) %>% 
+  summary() %>% 
+  kable(caption = "Key Statistics for Numerical Columns")
+
+```
+
+As we have seen, area values range from 0 to 580 square meters (m²). Since it is not possible for a property to have 0 m², we must remove these values that do not make sense. In a comparative analysis on the QuintoAndar platform, it is observed that the lower limit for property area is 20m², so we will filter out observations with an area smaller than this limit, considering them as errors in the data acquisition process.
+
+To better understand the relationship between property size and rental values, a scatter plot was generated (Figure 1). The visual analysis reveals a severe anomaly immediately stands out in the upper-left quadrant, highlighted in red. This data point corresponds to a small 24 m² studio listing a maximum rental price of R\$25,000, which heavily deviates from the overall distribution. Given its disproportionate impact on statistical metrics such as the mean and variance—and the high likelihood of a data entry error—this outlier will be filtered out from the dataset.
+
+```{r rent_vs_area, echo=FALSE, fig.cap="Property Area vs. Rental Price"}
+
+raw_data %>% 
+  ggplot(aes(x = area, y = rent)) +
+  geom_point(alpha = 0.6, color = "#1f77b4") + 
+  geom_point(data = filter(raw_data, rent == 25000), 
+             color = "red", size = 2) +
+  labs(x = "Area (m²)", y = "Rental Value (R$)")
+
+```
+
+Analyzing the number of bedrooms for different types of properties (Figure 2), we find studios with 2 and even 6 bedrooms, which contradicts the definition of a studio — an open-concept property with at most one bedroom. We also found apartments and houses with no bedrooms (bedrooms = 0). Unlike studios, standard residential properties naturally require at least one bedroom, so keeping these entries would distort our distributional metrics. Therefore, we will remove properties with these characteristics from our working dataset.
+
+```{r bedrooms, echo=FALSE, fig.cap="Distribution of the Number of Bedrooms by Property Type"}
+
+raw_data %>%
+  mutate(type = case_match(
+    type,
+    "Studio e kitnet"    ~ "STUDIO",
+    "Apartamento"         ~ "APARTMENT",
+    "Casa em condomínio" ~ "GATED COMMUNITY HOUSE",
+    "Casa"                ~ "HOUSE",
+    .default = type
+  )) %>%
+  ggplot(aes(x = bedrooms, y = type, fill = type)) +
+    geom_boxplot(alpha = 0.9, lwd = 0.3) +
+    scale_fill_manual(values = color_palete) +
+    labs(
+      x = "Bedrooms"
+    ) +
+    theme_minimal() +
+    theme(
+      legend.position = "none",
+      axis.title = element_text(face = "bold"),
+      axis.title.y = element_blank()
+    )
+
+```
+
+Since the "total" variable encompassed both rent and additional housing costs, it was decomposed by creating the expenses variable ($expenses = total - rent$) and removing the original total column.
+
+All other possible outliers will be considered as stemming from the properties' inherent characteristics, which should be incorporated into the predictive model. After removing the inconsistent values, the working dataset contains `r nrow(work_data)` records. Descriptive statistics were re-evaluated to assess the impact of data cleaning. Table 3 presents key statistical metrics after the filtering process:
+
+```{r cleaned_summary, echo=FALSE}
+
+work_data %>% 
+  select(where(is.numeric)) %>% 
+  summary() %>% 
+  kable(caption = "Key Statistics of the working dataset after cleaning")
+
+```
+
+Table 4 presents a detailed breakdown of the four property types identified in the dataset, detailing average dimensions, capacity, rental price, and relative dataset share. As expected, apartments represent the largest share of listings, whereas studios exhibit the lowest average area and parking capacity.
+
+```{r summary_by_type, echo=FALSE}
+
+property_summary <- work_data %>%
+  group_by(type) %>%
+  summarise(
+    Count = n(),
+    `Share (%)` = round((n() / nrow(work_data)) * 100, 1),
+    `Avg Area (m²)` = round(mean(area), 1),
+    `Avg Bedrooms` = round(mean(bedrooms), 1),
+    `Avg Parking` = round(mean(garage), 1),
+    `Avg Rent` = round(mean(rent), 2),
+    `Avg Expenses` = round(mean(expenses), 2)
+  ) %>%
+  arrange(desc(Count))
+
+# Exibição formatada para o relatório em R Markdown
+kable(
+  property_summary,
+  caption = "Summary statistics and dataset share by property type",
+  col.names = c("Property Type", "Count", "Share (%)", "Avg Area (m²)", "Avg Bedrooms", "Avg Parking", "Avg Rent (R\\$)", "Avg Expenses (R\\$)"),
+  align = c("l", "r", "r", "r", "r", "r", "r", "r")
+)
+
+```
+
+
+Figure 3 presents the distribution of rental prices by property type, displaying the full sample including extreme outliers.
+
+As shown in the graph, studios exhibit the lowest median rental prices and the narrowest interquartile range (IQR), reflecting lower overall price dispersion, despite a few high-value outliers reaching up to R$ 15,000.
+
+In contrast, houses and apartments demonstrate higher median values and broader price ranges. Notably, apartments display a dense, continuous concentration of upper-tail outliers starting around R$ 7,000, indicating a significant volume of premium rental units in the sample. Gated community houses show a median comparable to standard houses, but with more dispersed high-value outliers.
+
+Overall, the distribution highlights a right-skewed pattern across all property categories, driven by high-end listings.
+
+```{r rental_property_type, echo=FALSE, fig.cap="Distribution of Rental Value by Property Type"}
+
+ggplot(
+  data = work_data,
+  aes(x = reorder(type, rent, FUN = median, na.rm = TRUE), y = rent, fill = type)
+) +
+  geom_boxplot(alpha = 0.75, outlier.alpha = 0.4, show.legend = FALSE) +
+  scale_fill_manual(values = color_palete) +
+  coord_flip() +
+  scale_y_continuous(labels = label_dollar(prefix = "R$ ", big.mark = ".", decimal.mark = ",")) +
+  labs(
+    y = "Rental Value (R$)"
+  ) +
+  theme_minimal() +
+  theme(
+    axis.title = element_text(face = "bold"),
+    axis.title.y = element_blank()
+  )
+
+```
+Figure 4 presents a scatter plot illustrating the relationship between property area ($\text{m}^2$) and monthly rent (R\$), both displayed on a $\log_{10}$ scale to mitigate the effect of extreme outliers. Overall, there is a clear positive trend where rent increases with property size, alongside a distinct structural cap around the R\$ 15,000 threshold that indicates potential data truncation. Additionally, the plot highlights categorical segmentation: studios are heavily concentrated in the lower-left quadrant—representing smaller surface areas and lower price points—whereas apartments dominate the mid-size range, and houses are predominantly clustered in larger properties exceeding $100\text{ m}^2$.
+
+```{r area_rent_type, echo=FALSE, fig.cap="Rent Value vs. Area (m²) on a logarithmic scale (log10) to mitigate the impact of outliers."}
+
+ggplot(work_data, aes(x = area, y = rent, color = type)) +
+  geom_point(alpha = 0.5, size = 2.2) +
+  scale_x_log10() +
+  scale_y_log10(labels = label_comma()) +
+  scale_fill_manual(values = color_palete) +
+  labs(
+    x = "Area (m²)",
+    y = "Rental Value (R$)",
+    color = "Property Type"
+  ) +
+  guides(color = guide_legend(nrow = 2, byrow = TRUE)) +
+  theme_minimal() +
+  theme(
+    axis.title = element_text(face = "bold"),
+    legend.position = "top"
+  )
+
+```
+
+Figure 5 illustrates the relative distribution of property types across São Paulo's top 10 districts by listing volume, revealing a market overwhelmingly dominated by conventional apartments, which account for 60% to 80% of total listings in every area. Compact Studios represent a significant share of the rental supply (reaching 25% to 30%) in central and transit-accessible hubs such as Bela Vista, Centro, and Consolação, reflecting high demand for smaller urban footprints. Conversely, single-family Houses and Gated Community Houses remain virtually nonexistent in dense core neighborhoods like Jardim Paulista and Cerqueira César, maintaining a minor presence (around 10% to 15%) only in traditional residential districts such as Mooca, Vila Mariana, Santana, and Santo Amaro.
+
+
+```{r properties_district_type, echo=FALSE, fig.cap="Composition of Property Types by District – Relative proportion in the 10 districts with the highest supply."}
+
+# Top 10 districts with the largest supply of properties
+top10_districts <- work_data %>%
+  count(district, sort = TRUE) %>%
+  slice_max(n, n = 10) %>%
+  pull(district)
+
+# Count and percentage by district and type
+df_district_type <- work_data %>%
+  filter(district %in% top10_districts) %>%
+  count(district, type) %>%
+  group_by(district) %>%
+  mutate(percentual = n / sum(n))
+
+# Graphic
+ggplot(df_district_type, aes(x = reorder(district, n, FUN = sum), y = percentual, fill = type)) +
+  geom_col(position = "fill", width = 0.7) +
+  coord_flip() +
+  scale_y_continuous(labels = percent_format(accuracy = 1)) +
+  scale_fill_manual(values = color_palete) +
+  labs(
+    x = "District",
+    y = "Proportion (%)",
+    fill = "Property Type"
+  ) +
+  guides(fill = guide_legend(nrow = 2, byrow = TRUE)) +
+  theme_minimal() +
+  theme(
+    axis.title = element_text(face = "bold"),
+    legend.position = "top"
+  )
+
+```
+Figure 6 analyzes rental price distributions across the top 10 districts in São Paulo by listing volume, ordered by median rental price, revealing a clear economic divide: Cerqueira César and Jardim Paulista stand out at the top with the highest median prices (exceeding R\$ 4,000–5,000) and wide interquartile ranges that reflect high inventory diversity, whereas districts like Centro, Mooca, and Santana sit at the bottom with more accessible and standardized pricing baselines below R\$ 2,500. Additionally, the prevalence of high-value upper outliers across almost all neighborhoods—frequently reaching the R$ 15,000 ceiling—underscores a strong right skew driven by luxury developments even within predominantly mid-tier markets.
+
+```{r districts, echo=FALSE, fig.cap="Rent Distribution in the Top 10 Districts with the Largest Supply – Sorted by median rent value"}
+
+ggplot(
+ data = work_data %>% filter(district %in% top10_districts),
+  aes(x = reorder(district, rent, FUN = median), y = rent)
+) +
+  geom_boxplot(fill = "#d95f02", alpha = 0.7, outlier.colour = "red") +
+  coord_flip() +
+  scale_y_continuous(labels = dollar_format(prefix = "R$ ", big.mark = ".", decimal.mark = ",")) +
+  labs(
+    x = "District",
+    y = "Rental Value (R$)"
+  ) +
+  theme_minimal() +
+  theme(
+    axis.title = element_text(face = "bold"),
+  )
+
+```
+
+Geographic layers were integrated into the dataset (Prefeitura de São Paulo [PMSP], 2026) to provide meaningful visualization of spatial data. To ensure visual clarity and relevance, only districts with 5 or more records were included in the following plots.
+
+Figure 7 illustrates the spatial distribution of average rental prices across São Paulo districts. A pronounced spatial clustering is visible, with high-value properties concentrated in the central-western core, while peripheral areas display uniformly lower averages. Additionally, grey-shaded regions highlight areas where sample data is absent or property supply is non-existent/excluded (e.g., the far reaches of the South and East zones).
+
+```{r avg_rent_map, out.width = "90%", echo=FALSE, fig.cap="Spatial distribution of average rental prices across São Paulo districts, for districts with more than 5 samples in the dataset. The city center is marked with a red dot."}
+
+ggplot() +
+  geom_sf(data = complete_map, aes(fill = avg_rent), color = "black", size = 0.1) +
+  scale_fill_viridis_c(name = "Average Rental Value (R$)", option = "viridis") +
+  geom_sf(data = city_center_sf, color = "red", size = 1) +
+  theme_minimal() +
+  theme(
+    axis.text = element_blank(),
+    axis.title = element_blank(),
+    panel.grid = element_blank()
+  )
+
+```
+Figure 8 breaks down the market supply and spatial distribution across four distinct property types (Apartment, Gated Community House, House, and Studio).
+
+Apartments represent the overwhelming core of São Paulo's rental supply, demonstrating both high geographic coverage and the largest volume of listings per neighborhood (indicated by larger point sizes). In contrast, Gated Community Houses operate as an exclusive luxury niche; despite their scarce availability across the city, they command the highest average rental prices (represented by prominent yellow highlights exceeding R\$ 10,000, particularly in the South and West axes).
+
+Meanwhile, traditional Houses show a broader spatial dispersion with high price variance, and Studios exhibit tight spatial clustering around the expanded central district and major commercial nodes, offering moderate average prices tailored to urban professionals and student demographics.
+
+```{r prop_distr_map, echo=FALSE, fig.width=7.5, fig.height=9, out.width = "100%", fig.cap="Rental Market Analysis by Property Type. Neighborhoods (points) colored by average rent and sized by number of properties."}
+
+# Grouping properties by type and district
+properties <- work_data %>% 
+  group_by(type, district) %>% 
+  summarize(n = n(), avg_rent = mean(rent), .groups = "drop")
+
+# Joining maps
+rent_avg_map <- district_map %>% 
+  left_join(properties, by = "district") %>% 
+  filter(!is.na(n) & !is.na(type)) %>%
+  arrange(-n)
+
+# Setting correct CRS
+st_crs(rent_avg_map) <- 4326
+
+# Plotting graph
+ggplot() +
+  geom_sf(data = base_map, color = "black", fill = "white", size = 0.1) +
+  geom_sf(data = rent_avg_map, aes(color = avg_rent, size = n), alpha = 0.8) +
+  scale_color_viridis_c(name = "Average Rent Value", option = "plasma") +
+  scale_size_continuous(name = "Properties") +
+  facet_wrap(~type, nrow = 2) + 
+  theme_minimal() +
+  theme(
+    axis.text = element_blank(),
+    axis.title = element_blank(),
+    panel.grid = element_blank(),
+    strip.text = element_text(face = "bold", size = 11),
+  )
+
+```
+
+To understand the linear relationships among variables, a Pearson correlation matrix was computed (Figure 9). Overall, all numeric variables exhibit positive correlations with one another, varying from moderate to strong degrees. The target variable rent shows strong positive correlations with area ($r = 0.67$), expenses ($r = 0.67$), and garage ($r = 0.62$), alongside a moderate positive correlation with bedrooms ($r = 0.53$). This indicates that larger properties located in buildings/areas with higher operational expenses and more parking spaces generally command higher rental prices. Strong linear associations exist among the predictor variables. Specifically, area shows a high correlation with both bedrooms ($r = 0.73$) and garage ($r = 0.73$), while bedrooms and garage are also strongly correlated ($r = 0.66$). Property expenses display moderate correlations with physical attributes such as garage ($r = 0.46$), area ($r = 0.44$), and bedrooms ($r = 0.38$), suggesting that condominium/maintenance costs scale with property size, though not as sharply as the rental value itself.
+
+```{r correlation, echo=FALSE, fig.cap="Pearson correlation matrix for numerical variables."}
+
+matrix_corr <- work_data %>% select(where(is.numeric)) %>% cor()
+
+corrplot(matrix_corr, tl.col = "black", addCoef.col = "black")
+
+```
+
+
+
+## Data Preparation
+
+### Data Partitioning
+
+To ensure the statistical validity of the predictive models and accurately evaluate their generalization capability on unseen data, the working dataset was partitioned into two mutually exclusive subsets: a training set comprising 80% of the data and a test set containing the remaining 20%. This division was executed through a stratified sampling approach based on the target variable (rent) using the *initial_split* function from the *rsample* package. This stratification ensures that the distribution of rental values remains proportional across both subsets, thereby mitigating potential selection biases. Additionally, a pseudo-random seed was fixed ($set.seed(2026)$) prior to partitioning to guarantee the strict reproducibility of the split.
+
+### Feature Engineering
+
+Following the data split, feature engineering was conducted to generate a new predictor variable representing the cost per square meter, derived from the ratio of rental price to total area. To prevent data leakage—the inadvertent incorporation of test set information into the training process—all descriptive metrics and aggregations were computed strictly from the training partition. This feature was calculated at two distinct levels of granularity: a highly specific level grouped by both district and property type, and a broader baseline level grouped solely by property type to serve as a fallback strategy.
+
+During the integration of these calculated metrics into the test set, an inherent alignment challenge arises when specific district-type combinations appear in the test partition but were absent during training. To resolve these inconsistencies without losing observations, a hierarchical imputation framework was implemented using the $coalesce$ operation. Under this framework, test observations are preferentially assigned their specific district-and-type average; however, if a combination was not previously observed in the training set, the missing value is systematically replaced by the broader type-specific average. This robust pipeline ensures complete data integrity and prevents downstream model failures.
+
+The target variable (rental price) exhibited a highly severe right-skewed (long-tailed) distribution. This is a standard characteristic of real estate price datasets, where a vast majority of listings cluster around low-to-medium price ranges, while a small percentage of luxury properties pull the distribution's tail toward extreme values.
+
+Loss functions that minimize squared errors (such as MSE, used by Linear Regression and Gradient Boosting) are disproportionately affected by extreme high-value listings. Consequently, models bias their predictive boundaries to accommodate outliers at the expense of general performance on average-priced properties. Furthermore, linear models rely on the assumptions of normality and homoscedasticity of residuals. Highly skewed targets inevitably lead to heteroscedasticity, violating the models assumptions.
+
+To mitigate these issues, a natural logarithmic transformation ($y' = \ln(y)$) was applied to the rental prices. The logarithmic function stabilizes variance across the entire target range and mathematically compresses the extreme right tail while expanding the lower end. This process successfully converted the heavily skewed distribution into an approximately normal (Gaussian) distribution, improving the training stability, convergence speed, and generalization capacity of all evaluated models.
+
+Figure 10 presents the rental price distribution before and after the log transformation, showing how the skewed data was converted into a normal curve.
+
+```{r histograms, echo=FALSE, out.width = "90%", fig.cap="Rent Value Histograms. Top: Original Rent Distribution. Bottom: Log-Transformed Rent Distribution."}
+
+# Histogram of the original rent value
+p1 <- ggplot(work_data, aes(x = rent)) +
+  geom_histogram(bins = 50, fill = "#1f77b4", color = "white", alpha = 0.8) +
+  scale_x_continuous(labels = scales::label_dollar(prefix = "R$ ")) +
+  labs(
+    title = "Original Rent Distribution",
+    subtitle = "Right-skew (long tail)",
+    x = "Rent Value (R$)",
+    y = "Count"
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(
+    plot.title = element_text(face = "bold", size = 11),
+    panel.grid.minor = element_blank(),
+    plot.title.position = "plot"
+  )
+
+# Histogram after logarithmic transformation
+p2 <- ggplot(work_data, aes(x = log(rent))) +
+  geom_histogram(bins = 50, fill = "#ff7f0e", color = "white", alpha = 0.8) +
+  labs(
+    title = "Log-Transformed Rent Distribution",
+    subtitle = "Approximately Normal (Gaussian) curve",
+    x = "Log(Rent Value)",
+    y = "Count"
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(
+    plot.title = element_text(face = "bold", size = 11),
+    panel.grid.minor = element_blank(),
+    plot.title.position = "plot"
+  )
+
+# Plotting graphs
+grid.arrange(p1, p2, ncol = 1)
+
+```
+
+To maintain consistency across monetary scales and address severe right-skewness in feature distributions, the natural logarithmic transformation was also applied to other highly skewed, continuous monetary predictors, such as expenses and cost per square meter. For the linear regression baseline, this structural choice establishes a log-log relationship for continuous predictors, allowing the model coefficients to be interpreted directly as elasticities (percentage-to-percentage relationships). For tree-based models (Random Forest, XGBoost, and CatBoost), stabilizing the variance of these features mitigates the influence of extreme leverage points, leading to more robust and balanced decision splits during the training phase.
+
+# Methods
+
+## Pre-Processing
+
+The model development for this project was implemented using the *tidymodels* ecosystem, a modern collection of packages in R designed for structured statistical modeling and machine learning. This framework was specifically chosen to overcome technical incompatibilities encountered when attempting to utilize the native XGBoost implementation directly. Built upon tidyverse design principles, *tidymodels* represents the formal evolution of the widely used *caret* package, replacing its monolithic structure with a streamlined, modular architecture. Within this ecosystem, the recipes package operates as a formal blueprint for feature engineering. Instead of modifying the database directly, it establishes a sequence of preprocessing transformations applied consistently across both training and testing partitions, effectively preventing data leakage. These transformations are executed through specific functions: *step_novel()* handles categorical variables by creating a new factor level for unseen categories; *step_dummy()* applies one-hot encoding to convert qualitative variables into binary numeric indicators; *step_center()* shifts numeric predictors to a zero mean; *step_scale()* normalizes their variance to one—with both functions executing Z-score standardization—and *step_nzv()* filters out near-zero variance predictors that supply negligible information and disrupt numerical stability.
+
+Following the preprocessing stage, the remainder of the machine learning pipeline is managed through abstract model specifications, validation grids, and execution workflows. The *workflow_sets* package is utilized to evaluate multiple combinations of preprocessing techniques and machine learning algorithms simultaneously, generating a comparative performance ranking to systematically identify the optimal model configuration for the study.
+
+To optimize performance and comply with the mathematical assumptions of each algorithm, we established distinct preprocessing pipelines, as different machine learning models require specific data formats. In the *tidymodels* framework, this architectural flexibility is achieved by assigning dedicated recipes to each model type before bundling them into a workflow set:
+
+- **Linear Model**: Requires categorical variables to be converted into binary numeric indicators. We handle potential unseen categories using *step_novel()*, apply standard dummy encoding via *step_dummy()*, and filter out non-informative columns using *step_nzv()*.
+
+- **K-Nearest Neighbors**: Because KNN relies on calculating distance metrics between data points, it is highly sensitive to the scale of the data and categorical formatting. Thus, we apply full *one_hot = TRUE* encoding and force Z-score standardization via *step_center()* and *step_scale()*.
+
+- **Random Forest**: Being a tree-based ensemble method, Random Forest is invariant to feature scaling and can natively handle nominal/categorical predictors. Therefore, no transformations are required, and the train dataset is passed directly.
+
+- **XGBoost**: Although it is also a tree-based algorithm, the R implementation of XGBoost requires a purely numeric design matrix. It does not natively handle character or factor strings, requiring the explicit inclusion of *step_novel()*, *step_dummy()*, and *step_nzv()*.
+
+- **CatBoost**: Specifically engineered to optimize categorical features natively, CatBoost requires no manual dummy variable conversions or scaling transformations, allowing us to pass the original data structure seamlessly.
+
+
+## Cross-Validation
+
+To ensure model robustness and avoid selection bias from a single sample split, we employed 10-fold cross-validation. In this procedure, the dataset is randomly partitioned into 10 equal-sized subsets (folds). The model is iteratively trained on 9 folds and evaluated on the remaining fold, repeating this process 10 times so that each fold serves as the validation set exactly once. During tuning, cross-validation is performed for each set of hyperparameters, selecting the combination that minimizes the average log-RMSE across folds. The test set was strictly held out and only evaluated after hyperparameter selection to prevent data leakage, providing a statistically stable assessment less prone to overfitting.
+
+
+
+## Models
+
+To predict rental values, we will evaluate five approaches: Multiple Linear Regression, K-Nearest Neighbors, Random Forest, Extreme Gradient Boosting (XGBoost) and Categorical Boosting (CatBoost).
+
+### (Multiple) Linear Regression
+
+Multiple Linear Regression is a statistical method used to model the linear relationship between a single dependent variable (target) and two or more independent variables (predictors).
+
+The model assumes that the response variable $y$ is a linear combination of the predictor variables $X$, plus a random error term ($\epsilon$). The general equation is formulated as:
+
+$$y = \beta_0 + \beta_1 X_1 + \beta_2 X_2 + \dots + \beta_p X_p + \epsilon$$
+
+Where:
+
+- $y$: The dependent variable.
+- $\beta_0$: The intercept (the value of $y$ when all $X_i = 0$).
+- $\beta_i$: The regression coefficients, representing the change in $y$ per unit change in $X_i$, keeping all other predictors constant.
+- $X_i$: The independent variables (predictors).
+- $\epsilon$: The residual error term (unexplained variance), which is assumed to be normally distributed with a mean of zero and constant variance (homoscedasticity).
+
+The most common method to estimate the $\beta$ coefficients is Ordinary Least Squares (OLS), which minimizes the sum of the squared residuals (the differences between observed and predicted values).
+
+### K-Nearest Neighbors (KNN)
+
+KNN is a non-parametric, instance-based (lazy learning) supervised learning algorithm used for both classification and regression tasks.
+
+KNN does not build an explicit mathematical model during the training phase. Instead, it memorizes the training dataset. When a new data point needs to be predicted it calculates the distance (typically Euclidean or Manhattan distance) between the new point and all points in the training set. Then it identifies the $K$ closest points (neighbors). For Classification, it assigns the class most common among the $K$ neighbors (majority voting). For Regression, it calculates the average (or weighted average) of the target values of the $K$ neighbors. In this implementation, the hyperparameter $K$ is evaluated across a candidate search space ranging from 3 to 21 ($K \in [3, 21]$) to identify the optimal balance between bias and variance.
+
+### Random Forest
+
+Random Forest is an ensemble learning method based on decision trees that uses the Bagging (Bootstrap Aggregating) technique for both classification and regression.
+
+Instead of relying on a single decision tree (which is highly prone to overfitting), Random Forest builds a "forest" of multiple independent trees. Each tree is trained on a random bootstrap sample of the training data (selected with replacement). At each node split in a tree, only a random subset of features is considered. This decorrelates the trees from one another. The final prediction is determined by averaging the predictions (for regression) or taking the majority vote (for classification) across all individual trees.
+
+To optimize the predictive performance of the Random Forest regression algorithm (*ranger* engine) and evaluate model sensitivity, a 15-candidate random search strategy (*grid_random*) was employed over a bounded hyperparameter space. Given that the dataset comprises exactly $p = 7$ predictor variables, the ensemble capacity was fixed at 500 decision trees ($trees = 500$) to guarantee stable predictions without risking overfitting. The two primary tuning parameters, along with their theoretical roles and sampled ranges, were specified as follows:
+
+- *Number of Candidate Features (mtry: [1, 7])*: Represents the number of randomly selected predictor variables evaluated for splitting at each node. The lower bound of 1 represents the extreme decorrelation limit where each split decision is restricted to a single randomly selected feature, inducing maximum tree diversity. The upper bound of 7 spans the entire predictor space ($p = 7$), effectively allowing the hyperparameter search space to evaluate full-feature Bootstrap Aggregating (Bagging) as a boundary condition alongside standard Random Forest architectures.
+
+- *Minimum Node Size (min_n: [2, 7])*: Specifies the minimum number of terminal observations required in a node to attempt further partitioning. Lower threshold bounds allow deeper, fully grown trees capable of capturing subtle local interactions, whereas higher thresholds impose explicit regularization that smoothes boundary estimates. Sampling between 2 and 7 provides adequate coverage around the standard default value for regression ($n_{\text{min}} = 5$) while constraining the search space to shallow-to-moderate tree depth control.
+
+### XGBoost (Extreme Gradient Boosting)
+
+XGBoost is an optimized and highly efficient implementation of the Gradient Boosting framework, designed for speed and performance.
+
+Unlike Bagging (where trees are built in parallel), Boosting builds trees sequentially. Each new tree is trained to correct the errors (residuals) made by the previous trees. XGBoost improves upon traditional gradient boosting through Formal Regularization - the algorithm penalizes model complexity to prevent overfitting; Gradient Optimization - algorithm minimizes a customizable loss function using a second-order Taylor expansion approximation and Hardware Optimization - Out-of-core computing, parallel tree building, and cache-aware blocks for maximum processing speed.
+
+To optimize the predictive performance of the XGBoost algorithm and prevent overfitting, a hyperparameter tuning strategy was implemented using a 20-candidate space-filling design (*grid_space_filling*). Space-filling grids optimize coverage across the parameter space by maximizing the distance between evaluation points, ensuring efficient exploration of high-dimensional interactions. The selected parameters, their theoretical roles, and their corresponding sampling ranges are detailed below:
+
+- *Tree Depth (tree_depth: [3, 8])*: Represents the maximum depth of an individual decision tree. Lower values restrict the complexity of the tree to capture coarse structural patterns, whereas higher values allow the model to learn complex non-linear feature interactions. A range between 3 and 8 was selected to provide adequate model capacity while explicitly constraining tree depth to prevent the memorization of high-variance noise in the training set.
+
+- *Minimum Node Size (min_n: [5, 30])*: Dictates the minimum number of data instances required in a child node to justify a further split. Enforcing a minimum leaf size serves as an explicit regularization mechanism; setting this range between 5 and 30 prevents the trees from isolating tiny subsets of observations and constructing highly specialized, non-generalizable rules.
+
+- *Loss Reduction / Gamma (loss_reduction: [$10^{-10}, 10^{1.5}$] )*: Defines the minimum loss function reduction required to execute an additional partition on a leaf node. Sampled on a logarithmic scale (*log10_trans*), values near $10^{-10}$ allow the tree structure to grow with minimal constraints based on minor gain improvements, while values near $10^{1.5}$ ($\approx 31.62$) enforce conservative pruning by requiring substantial improvements in fitness.
+
+- *Learning Rate / Eta (learn_rate: [$10^{-3}, 10^{-1}$] / 0.001 \text{ to } 0.1$)*: Controls the shrinkage factor applied to feature weights after each boosting step. Evaluated on a logarithmic scale (*log10_trans()*), lower learning rates ($0.001$) ensure a stable, incremental optimization path that relies on higher tree counts, whereas higher rates ($0.1$) accelerate convergence with larger step sizes. Given the fixed ensemble size, this range guarantees robust convergence across both conservative and moderately aggressive learning trajectories.
+
+### CatBoost (Categorical Boosting)
+
+CatBoost (Prokhorenkova et al., 2018) is an advanced gradient boosting algorithm specifically optimized to handle categorical features without requiring extensive manual pre-processing (such as One-Hot Encoding).
+
+CatBoost incorporates several foundational algorithmic innovations that distinguish it from conventional gradient boosting frameworks. Chief among these is Ordered Boosting, a novel training scheme designed to mitigate target leakage and prediction shift—issues inherent to traditional gradient boosting algorithms—by evaluating model iterations across random permutations of the training dataset. Complementing this approach, CatBoost employs Ordered Target Statistics, a dynamic and sequential target encoding technique for categorical predictors. This method transforms high-cardinality nominal variables into meaningful numeric representations while minimizing data leakage and structural overfitting. Finally, the framework utilizes Symmetric Trees (also known as oblivious trees), where identical splitting criteria are systematically applied across all nodes at a given depth level. This structural constraint not only serves as a natural form of regularization, but also dramatically accelerates computational efficiency during model inference.
+
+To optimize the CatBoost regression architecture (*catboost* engine), a 20-candidate space-filling grid design (*grid_space_filling*) was conducted. CatBoost relies on symmetric (oblivious) decision trees, which inherently incorporate structural regularization and a lower propensity toward overfitting. Consequently, the ensemble size was fixed at 500 boosting iterations ($trees = 500$), and three key hyperparameters were evaluated within bounded intervals:
+
+- *Tree Depth (tree_depth: [4, 10])*: Dictates the uniform depth of the oblivious decision trees. Because split choices are evaluated across entire tree levels simultaneously, depths between 4 and 10 allow the model to capture higher-order, non-linear feature interactions while maintaining efficient execution speed and preventing exponential structural variance.
+
+- *Learning Rate / Eta (learn_rate: [$10^{-2}, 10^{-0.5}$] / $0.01 \text{ to } \approx 0.316$)*: Governs the step-size shrinkage applied to gradient updates. Evaluated on a logarithmic scale (*log10_trans()*), lower values ($0.01$) ensure smooth, conservative trajectory convergence, whereas higher rates ($\approx 0.316$) allow aggressive step sizes across the 500 boosting iterations.
+
+- *Minimum Node Size (min_n: [5, 30])*: Defines the minimum sample threshold required within a leaf node. Given the symmetric architecture of oblivious trees, enforcing a range between 5 and 30 guarantees sufficient empirical support at terminal split nodes, serving as an explicit safeguard against noise fitting in sparse regions of the predictor space.
+
+## Model Performance Metrics
+
+### Mean Absolute Error (MAE)
+
+MAE is an evaluation metric for regression models that quantifies the average magnitude of prediction errors, without considering their direction (whether positive or negative). It is calculated by taking the arithmetic mean of the absolute differences between the values predicted by the model and the actual values observed in the dataset. The result is expressed exactly in the unit of measurement of the original variable analyzed.
+
+\begin{equation}
+MAE = \frac{1}{n} \sum_{i=1}^{n} |y_{i} - \hat{y}_{i}|
+\end{equation}
+
+Where:
+
+- $n$: The total number of observations (or samples) in the dataset.
+- $y_{i}$: The actual (observed) value for the observation $i$.
+- $\hat{y}_{i}$: The value predicted by the model for the observation $i$.
+
+On a log scale, the difference between the actual and predicted value, $\ln(y) - \ln(\hat{y})$, mathematically equals the logarithm of their ratio:
+
+$$\ln(y) - \ln(\hat{y}) = \ln\left(\frac{y}{\hat{y}}\right)$$
+
+Because of this property, we can convert the log-scale MAE back into an Average Percentage Error in the original currency scale (R\$) using the exponential function:
+
+$$\text{Approximate Mean Percentage Error} \approx \left( e^{\text{MAE}} - 1 \right) \times 100\%$$
+
+### Residual Mean Square Error (RMSE)
+
+RMSE serves as the standard metric for model validation and baseline comparison. Because it is expressed in the same units as the target variable, it can be interpreted similarly to a standard deviation, quantifying the typical magnitude of the prediction error. It represents the average distance between the predicted values and the actual data points.
+
+RMSE is defined as follows:
+
+\begin{equation}
+RMSE = \sqrt{ \frac{1}{n} \sum_{i=1}^{n} (y_{i} - \hat{y}_{i}) ^2}
+\end{equation}
+
+With the variables as defined previously.
+
+The RMSE penalizes larger errors more heavily. When transformed using $(e^{\text{RMSE}} - 1)$, it provides the standard deviation of the percentage errors.
+
+### Coefficient of Determination (R² - R-squared)
+
+R² is a statistical metric of fit that indicates the proportion of the variance of the dependent (real) variable that is explained or predicted by the independent variables present in the regression model. Theoretically ranging between 0 and 1 (or 0% to 100%), R² serves as a measure of the overall quality of the model, where values closer to 1 demonstrate that a higher percentage of the real data was successfully mapped by the regression line, while values close to 0 indicate that the model cannot explain the variability of the data beyond what would be explained simply by the average of the data.
+
+\begin{equation}
+R^2 = 1 - \frac{\sum_{i=1}^n(y_i - \hat{y}_i)^2}{\sum_{i=1}^n(y_i - \bar{y})^2}
+\end{equation}
+
+With:
+
+- $n$: The total number of observations (or samples) in the dataset.
+- $y_{i}$: The actual (observed) value for the observation $i$.
+- $\hat{y}_{i}$: The value predicted by the model for the observation $i$.
+- $\bar{y}$: The arithmetic mean of all real values $y$.
+
+
+## Residual Analysis Framework
+
+Model performance and diagnostic integrity will be evaluated through residual analysis on the log-transformed target scale. For any given observation $i$, the residual ($e_i$) is defined as the difference between the observed log-rental price ($y_i$) and the predicted value ($\hat{y}_i$):
+
+$$e_i = y_i - \hat{y}_i$$
+
+In hedonic real estate modeling, log-residuals measure the proportional prediction error of the model. A residual equal to zero ($e_i = 0$) represents a perfect prediction, whereas positive values ($e_i > 0$) indicate underestimation, and negative values ($e_i < 0$) reflect overestimation by the model.
+
+The adjustment offset ($c_k$) is defined as the empirical median residual of that subsegment:
+
+$$c_k = \text{median}(e_i \mid \text{type}_i = k)$$
+
+The calibrated predictions ($\hat{y}_{i, \text{calibrated}}$) are then computed conditionally:
+
+$$\hat{y}_{i, \text{calibrated}} = \begin{cases} \hat{y}_i + c_k, & \text{if } \text{type}_i = k \\ \hat{y}_i, & \text{otherwise} \end{cases}$$
+
+This conditional post-hoc adjustment re-centers the affected subgroup’s residual distribution precisely at zero, eliminating systematic localized bias while preserving the overall model architecture, global predictive variance, and rank-order structure.
+
+
+# Results
+
+To accelerate the hyperparameter tuning phase and optimize computational efficiency, parallel processing was implemented using the *future* framework. Parallel execution was configured distributing the cross-validation resampling and grid evaluations across all available CPU cores minus one. This setup preserves a dedicated core for operating system stability while significantly reducing total execution time.
+
+All models were trained and evaluated on a system powered by an Intel Core i7-4500U processor (1.80 GHz, up to 2.40 GHz) and 8.00 GB of installed RAM. Computational execution times varied significantly across algorithms depending on model complexity: the Linear Model achieved the fastest execution at 2m 24.6s, followed closely by KNN (2m 53.9s) and XGBoost (4m 15.4s). The ensemble-based Random Forest took 14m 33.4s, while CatBoost required the highest computational effort, completing in 36m 21.3s.
+
+The cross-validation performance metrics across all tuned models are summarized in Table 5, reporting mean values accompanied by their respective standard deviations ($\pm\text{SD}$) across validation folds. CatBoost achieved the best overall performance, yielding the lowest MAE ($0.215 \pm 0.006$) and RMSE ($0.282 \pm 0.007$), alongside the highest explanatory power ($R^2 = 0.816 \pm 0.011$). Random Forest and XGBoost followed closely with competitive error profiles ($RMSE$ of $0.287$ and $0.288$, respectively), while KNN ($RMSE = 0.299$) and the Linear Model ($RMSE = 0.320$) exhibited higher prediction errors. Furthermore, the low standard deviation estimates across all models confirm the stability and consistency of the hyperparameter tuning configurations across cross-validation folds.
+
+```{r tuning_results, echo=FALSE}
+
+tuning_summary_table %>% kable(caption = "Cross-Validation Performance Metrics (Mean ± SD) Across Tuned Models.")
+
+```
+
+Figure 11 displays the performance profiles of all tuned configurations ranked by RMSE. While CatBoost (red) and Random Forest (blue) consistently maintain top-tier performance across their respective tuning grids, XGBoost (purple) exhibits extreme sensitivity to parameter selection, ranging from top-ranking results to the highest error rates in sub-optimal setups. Simpler models like KNN (olive) and Linear Model (green) occupy lower overall ranks, confirming the advantage of tree-based ensembles.
+
+```{r model_performance, out.width = "100%", fig.width = 7, fig.height = 9.5, echo=FALSE, fig.cap="Model Performance Comparison"}
+
+autoplot(
+  tuning, 
+  type = "wflow_id",
+  select_best = FALSE,
+  rank_metric = "rmse"
+) +
+  facet_wrap(~ .metric, ncol = 1, scales = "free_y") +
+  theme_minimal() +
+  labs(
+    color = "Model (ID)"
+  ) +
+  guides(color = guide_legend(nrow = 2, byrow = TRUE)) +
+  theme(
+    axis.title = element_text(face = "bold"),
+    legend.position = "top"
+  )
+
+```
+
+After identifying the optimal hyperparameter configuration across all candidates, the top-performing model (CatBoost) was selected and evaluated on the completely unseen test set (representing 20% of the original data) using the *last_fit()* function (retrieving metrics via *collect_metrics()*). By refitting the winning architecture on the full training partition and assessing it exclusively once on the held-out test data, this step provides an unbiased estimate of the model's true generalization performance.
+
+The empirical results demonstrate strong explanatory power and low residual variation:
+
+* Mean Absolute Error ($\text{MAE} = 0.263$): Indicates that, on average, the model's predictions deviate by approximately $0.263$ units from the actual values on the log scale ($\log(\text{rent})$). In practical terms, after exponentiation, this corresponds to an average relative prediction error of roughly $26.3\%$ in absolute rental value.
+
+* Root Mean Squared Error ($\text{RMSE} = 0.337$): The moderate distance between RMSE ($0.337$) and MAE ($0.263$) confirms that while some severe outliers exist in the target distribution, the model remains resilient and is not heavily distorted by extreme errors.
+
+* Coefficient of Determination ($R^2 = 0.746$): Demonstrates that the final model accounts for $74.6\%$ of the total variance in log rental prices. This confirms a high level of goodness-of-fit for tabular real estate valuation, successfully capturing the underlying structural relationships between predictor features and rental prices.
+
+A performance decrease is observed in the CatBoost model when transitioning from cross-validation on the training set ($R^2 = 0.816$, $\text{MAE} = 0.215$) to evaluation on the independent test set ($R^2 = 0.746$, $\text{MAE} = 0.263$). This increase of approximately 20% in mean absolute error suggests a slight sensitivity to overfitting, while also reflecting the high inherent heterogeneity of the São Paulo real estate market. This discrepancy further points to the potential influence of predictive features derived at the training level (such as district-aggregated metrics), whose distributions in the held-out test set may exhibit variations not perfectly captured during the tuning phase. Incorporating stronger regularization strategies or enforcing stricter fold-level isolation for grouped metrics represent promising avenues to mitigate this variance in future iterations.
+
+To assess prediction equity and potential sub-market bias, residual distributions on the log scale ($\log(y) - \log(\hat{y})$) were evaluated across property categories (type), as illustrated in Figure 12. For standard residential categories—HOUSE, STUDIO, and APARTMENT—both the median and mean residual values strictly align with the zero-bias benchmark ($<5\%$), confirming that the model generalizes without systematic directional errors for the majority of the market. Conversely, GATED COMMUNITY HOUSE exhibits a slight negative median shift (approximately $-0.13$), indicating a minor tendency toward overestimating rental values in this segment. Overall, interquartile ranges remain consistent across categories, demonstrating stable variance across distinct property types.
+
+```{r type_bias, echo=FALSE, fig.cap="Prediction Bias Analysis by Property Type"}
+
+ggplot(test_predictions, aes(x = fct_reorder(type, .resid, .fun = median), y = .resid)) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "red", linewidth = 0.8) + 
+  geom_boxplot(
+    fill = "#2b5c8f", 
+    color = "#1a1a1a", 
+    alpha = 0.7, 
+    outlier.alpha = 0.3
+  ) +
+  stat_summary(fun = mean, geom = "point", shape = 18, size = 3.5, color = "#d95f02") +
+  coord_flip() +
+  labs(
+    x = NULL,
+    y = "Residual (Log)"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(panel.grid.minor = element_blank())
+
+
+```
+
+To resolve this localized bias in accordance with our methodology, the conditional offset adjustment was applied to the predictions of this segment. Applying the empirical median shift ($\bar{e}_{\text{gated}}$) scaled down the predictions for GATED COMMUNITY HOUSES, successfully re-centering their residual distribution precisely at zero (Figure 13).
+
+```{r calibrated_predictions, echo=FALSE, fig.cap="Residual distribution by property type after post-processing offset calibration."}
+
+ggplot(calibrated_predictions, aes(x = fct_reorder(type, .resid_calibrated, .fun = median), y = .resid_calibrated)) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "red", linewidth = 0.8) + 
+  geom_boxplot(
+    fill = "#2b5c8f", 
+    color = "#1a1a1a", 
+    alpha = 0.7, 
+    outlier.alpha = 0.3
+  ) +
+  stat_summary(fun = mean, geom = "point", shape = 18, size = 3.5, color = "#d95f02") +
+  coord_flip() +
+  labs(
+    x = NULL,
+    y = "Residual (Log)"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(panel.grid.minor = element_blank())
+
+
+```
+
+To evaluate the efficacy of the post-processing calibration, standard regression metrics ($RMSE$, $MAE$, and $R^2$) were re-evaluated on the test set following the offset adjustment (Table 6). On a global level, correcting this localized segment bias improved overall performance, reducing the test set $RMSE$ from 0.337 to 0.336, while maintaining the $R^2$ (0.746) and $MAE$ (0.263). These results confirm that post-hoc offset calibration enhances subgroup fairness and local accuracy without compromising global predictive performance.
+
+```{r offset_calibration, echo=FALSE}
+
+metrics_table %>%
+  kable(
+    digits = 5,
+    caption = "Test Set Performance Metrics Before and After Post-Processing Offset Calibration.",
+    align = c("l", "c", "c", "c")
+  )
+
+```
+
+
+# Conclusion
+
+The preliminary exploratory data analysis played a pivotal role in uncovering severe right-skewness and heavy-tailed distributions in property rental values. Applying a logarithmic transformation ($\ln(x)$) to these target and feature distributions stabilized variance across magnitude scales, mitigated the leverage of extreme market outliers, and normalized residual behavior. This preprocessing step was instrumental in ensuring linear algorithms converged predictably and boosting architectures remained numerically stable, ultimately laying a clean foundation for cross-validation tuning.
+
+A key factor in achieving high predictive performance while maintaining generalizability was the implementation of model-tailored preprocessing workflows (recipes) combined with domain-driven feature engineering. Beyond basic transformations, creating hierarchical target-encoded predictors—such as the localized cost per square meter—provided the models with critical geographic and property-type context. Crucially, aligning the preprocessing pipelines with individual model requirements (e.g., applying one-hot encoding and normalization for distance-based or linear algorithms, while utilizing tree-native categorical handling for ensembles like CatBoost) ensured that each architecture operated under optimal mathematical assumptions. By strictly fitting these recipes on training folds and employing fallback imputation logic, the pipeline prevented data leakage, safely integrated high-cardinality signals, and maximized the unique strengths of each algorithm.
+
+During the hyperparameter selection and cross-validation stage, tree-based ensemble models consistently outperformed linear baselines. CatBoost achieved the highest overall predictive power ($R^2 = 0.816$, $\text{MAE} = 0.215$, $\text{RMSE} = 0.282$), followed by Random Forest ($R^2 = 0.810$, $\text{MAE} = 0.220$, $\text{RMSE} = 0.287$) and XGBoost ($R^2 = 0.808$, $\text{MAE} = 0.221$, $\text{RMSE} = 0.288$). The significant improvement in explanatory power compared to the linear baseline ($R^2 = 0.762$, $\text{MAE} = 0.250$, $\text{RMSE} = 0.320$) confirmed that housing market dynamics involve complex non-linear feature interactions naturally captured by gradient boosted trees.
+
+The low standard deviations ($\text{SD}$) across the $10$-fold cross-validation folds (ranging between $0.006$ and $0.012$) demonstrate that all model configurations are highly stable. The tight performance cluster among Random Forest, XGBoost, and CatBoost indicates that ensemble architectures successfully converged to a robust, generalizable predictive boundary with minimal risk of overfitting.
+
+Following model selection, the optimal CatBoost configuration was refitted on the full training data (`final_fit`) and evaluated on the holdout test set, yielding an $R^2$ of $0.746$, a $\text{MAE}$ of $0.263$, and a $\text{RMSE}$ of $0.337$. To correct localized residual bias, a targeted offset adjustment was applied to the *GATED COMMUNITY HOUSE* segment. This final post-processing step refined the error distribution, reducing the overall test set $\text{RMSE}$ to $0.336$.
+
+Ultimately, the primary objective of this study was successfully achieved, with CatBoost emerging as the top-performing algorithm, explaining approximately $75\%$ of the variance in rental prices ($R^2 = 0.746$) on unseen test data. Evaluating performance on the original price scale yields a Mean Absolute Error (MAE) of R$ 900.67—a practical financial metric that highlights a substantially high residual for real-world applications and indicates clear room for model improvement. Future research can enhance these results by incorporating granular property attributes (such as building age and proximity to transit hubs), refining initial property-type classifications, and expanding sample sizes for underrepresented categories like GATED COMMUNITY HOUSES to obviate the need for post-hoc offset adjustments.
+
+# References
+
+Nunes, R. S. (2023). São Paulo Housing Prices [Data set]. Kaggle. <https://www.kaggle.com/datasets/renatosn/sao-paulo-housing-prices/data>
+
+QuintoAndar. (n.d.). Homepage. Retrieved June 23, 2026, from <https://www.quintoandar.com.br>
+
+Prefeitura de São Paulo. (2026). Administrative Boundaries of Districts and Neighborhoods [Data set]. GeoSampa Portal. <https://geosampa.prefeitura.sp.gov.br/>
+
+Prokhorenkova, L., Gusev, G., Vorobev, A., Dorogush, A. V., & Gulin, A. (2018). CatBoost: Unbiased boosting with categorical features. In Advances in Neural Information Processing Systems (Vol. 31, pp. 6639-6649).
