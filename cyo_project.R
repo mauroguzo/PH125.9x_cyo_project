@@ -213,7 +213,6 @@ train_set <- train_set %>%
   mutate(cost_m2 = cost_m2_district_type) %>%
   select(-cost_m2_district_type)
 
-
 # Joining cost per m² on test set - replacing by the general cost per m² when district do not match
 test_set <- test_set %>%
   left_join(cost_m2_district_type, by = c("district","type")) %>%
